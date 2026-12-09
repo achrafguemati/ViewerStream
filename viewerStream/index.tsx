@@ -18,10 +18,14 @@
 
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings, SettingsStore } from "@api/Settings";
+import { Heading } from "@components/Heading";
+import { Paragraph } from "@components/Paragraph";
 import { Logger } from "@utils/Logger";
-import definePlugin, { makeRange, OptionType } from "@utils/types";
+import definePlugin, { makeRange, OptionType, PluginSettingComponentProps } from "@utils/types";
+import { findStoreLazy } from "@webpack";
 import {
     ChannelRTCStore,
+    Checkbox,
     FluxDispatcher,
     MediaEngineStore,
     Menu,
@@ -32,34 +36,20 @@ import {
 const logger = new Logger("ViewerStream");
 
 type Quality = "auto" | "source" | "1440p" | "1080p" | "720p" | "480p" | "360p";
+type RealQuality = Exclude<Quality, "auto">;
 
-const QUALITY_SIZES: Record<Exclude<Quality, "auto">, { width: number; height: number; }> = {
-    source: { width: 3840, height: 2160 },
-    "1440p": { width: 2560, height: 1440 },
-    "1080p": { width: 1920, height: 1080 },
-    "720p": { width: 1280, height: 720 },
-    "480p": { width: 854, height: 480 },
-    "360p": { width: 640, height: 360 },
-};
+const QUALITY_ORDER: Quality[] = [
+    "auto",
+    "source",
+    "1440p",
+    "1080p",
+    "720p",
+    "480p",
+    "360p",
+];
 
-/** The last real size Discord reported for a stream, used to restore Auto. */
-const lastRealSize = new Map<string, { width: number; height: number; zoom?: number; }>();
-/** Stream connections we already boosted, so a manual volume change is left alone. */
-const boostedAudio = new WeakMap<object, Set<string>>();
-/** Stream connections whose ducking we disabled, so it can be restored. */
-const duckingFixed = new WeakSet<object>();
-
-interface VideoSizeEvent {
-    type: "VIDEO_SIZE_UPDATE";
-    streamId: string;
-    dimensions: { width: number; height: number; };
-    zoom?: number;
-    /** Marks events this plugin dispatched, so they are not processed again. */
-    __viewerStreamForced?: boolean;
-}
-
-const QUALITY_OPTIONS: Array<{ label: string; value: Quality; default?: boolean; }> = [
-    { label: "Auto (recommended)", value: "auto", default: true },
+const QUALITY_OPTIONS: Array<{ label: string; value: Quality; }> = [
+    { label: "Auto (let Discord decide)", value: "auto" },
     { label: "Source (original)", value: "source" },
     { label: "1440p", value: "1440p" },
     { label: "1080p", value: "1080p" },
@@ -68,11 +58,139 @@ const QUALITY_OPTIONS: Array<{ label: string; value: Quality; default?: boolean;
     { label: "360p (data saver)", value: "360p" },
 ];
 
+const DEFAULT_QUALITIES: Quality[] = ["1080p", "720p", "480p"];
+
+const QUALITY_SIZES: Record<RealQuality, { width: number; height: number; }> = {
+    source: { width: 3840, height: 2160 },
+    "1440p": { width: 2560, height: 1440 },
+    "1080p": { width: 1920, height: 1080 },
+    "720p": { width: 1280, height: 720 },
+    "480p": { width: 854, height: 480 },
+    "360p": { width: 640, height: 360 },
+};
+
+interface Size {
+    width: number;
+    height: number;
+}
+
+interface QualityRung extends Size {
+    quality: RealQuality;
+}
+
+interface VideoSizeEvent {
+    type: "VIDEO_SIZE_UPDATE";
+    streamId: string;
+    dimensions: Size;
+    zoom?: number;
+    /** Marks events this plugin dispatched, so they are not processed again. */
+    __viewerStreamForced?: boolean;
+}
+
+interface PerformanceStats {
+    packetLossRate?: number;
+    frameRate?: number;
+    /** Discord reports the received video height here, not the full resolution. */
+    resolution?: number;
+    numDatapoints?: number;
+}
+
+interface MediaEngineStatsStoreLike {
+    getAccumulatedPerformanceStats(
+        mediaEngineConnectionId: string,
+        userId: string,
+        window: "short" | "long"
+    ): PerformanceStats | null;
+}
+
+/** Quality currently used for each stream owner, as an index into that stream's ladder. */
+const qualityIndex = new Map<string, number>();
+/** When the last automatic quality change happened, for cooldowns. */
+const lastQualityChange = new Map<string, number>();
+/** When the connection started looking stable, for stepping back up. */
+const goodSince = new Map<string, number>();
+/** The last real size Discord reported for a stream, used to restore Auto. */
+const lastRealSize = new Map<string, Size & { zoom?: number; }>();
+/** Volume already sent for each stream owner, so we do not spam the dispatcher. */
+const appliedVolume = new Map<string, number>();
+/** Stream connections whose ducking we disabled, so it can be restored. */
+const duckingFixed = new WeakSet<object>();
+
+let qualityTimer: ReturnType<typeof setInterval> | null = null;
+let statsStore: MediaEngineStatsStoreLike | null | undefined;
+
+function isQuality(value: unknown): value is Quality {
+    return typeof value === "string" && QUALITY_ORDER.includes(value as Quality);
+}
+
+function normalizeQualities(qualities: Quality[]): Quality[] {
+    const unique = [...new Set(qualities.filter(isQuality))];
+    if (unique.includes("auto")) return ["auto"];
+    if (unique.length === 0) return ["auto"];
+
+    return QUALITY_ORDER.filter(quality => quality !== "auto" && unique.includes(quality));
+}
+
+function getAllowedQualities(): Quality[] {
+    const stored = settings.store.allowedQualities;
+    return normalizeQualities(Array.isArray(stored) ? stored : DEFAULT_QUALITIES);
+}
+
+function hasAutoQuality() {
+    return getAllowedQualities().includes("auto");
+}
+
+function toggleQuality(selected: Quality[], quality: Quality): Quality[] {
+    if (quality === "auto") {
+        return selected.includes("auto") ? [...DEFAULT_QUALITIES] : ["auto"];
+    }
+
+    const withoutAuto = selected.filter(item => item !== "auto");
+    const next = withoutAuto.includes(quality)
+        ? withoutAuto.filter(item => item !== quality)
+        : [...withoutAuto, quality];
+
+    return normalizeQualities(next.length ? next : ["auto"]);
+}
+
+function describeQualities(qualities: Quality[]) {
+    if (qualities.includes("auto")) return "Auto (Discord decides)";
+    return qualities
+        .map(quality => QUALITY_OPTIONS.find(option => option.value === quality)?.label ?? quality)
+        .join(" + ");
+}
+
+function QualitiesSetting({ setValue }: PluginSettingComponentProps) {
+    const { allowedQualities } = settings.use(["allowedQualities"]);
+    const selected = normalizeQualities(Array.isArray(allowedQualities) ? allowedQualities : DEFAULT_QUALITIES);
+
+    return (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <Heading tag="h5">Allowed stream qualities</Heading>
+            <Paragraph>
+                Pick every quality you are happy to watch. The best one is used first, and if your
+                connection struggles it drops to the next one instead of stopping. Keep at least one.
+            </Paragraph>
+
+            {QUALITY_OPTIONS.map(option => (
+                <Checkbox
+                    key={option.value}
+                    value={selected.includes(option.value)}
+                    onChange={() => setValue(toggleQuality(selected, option.value))}
+                    size={20}
+                >
+                    {option.label}
+                </Checkbox>
+            ))}
+        </div>
+    );
+}
+
 const settings = definePluginSettings({
-    defaultQuality: {
-        type: OptionType.SELECT,
-        description: "Quality used for every stream you watch. Your choice is saved and reused automatically. You can also change it by right-clicking a stream.",
-        options: QUALITY_OPTIONS,
+    allowedQualities: {
+        type: OptionType.COMPONENT,
+        component: QualitiesSetting,
+        default: DEFAULT_QUALITIES,
     },
     streamVolume: {
         type: OptionType.SLIDER,
@@ -88,17 +206,11 @@ const settings = definePluginSettings({
     },
 });
 
-function getQuality(): Quality {
-    return settings.store.defaultQuality as Quality;
-}
-
-function getTargetSize(
-    quality: Exclude<Quality, "auto">,
-    maxResolution?: { width: number; height: number; }
-) {
+function getTargetSize(quality: RealQuality, maxResolution?: Partial<Size>): Size {
     if (quality === "source" && maxResolution?.width && maxResolution.height) {
-        return maxResolution;
+        return { width: maxResolution.width, height: maxResolution.height };
     }
+
     return QUALITY_SIZES[quality];
 }
 
@@ -115,14 +227,37 @@ function getStreamParticipants() {
 }
 
 function findParticipantByOwner(ownerId: string) {
-    return getStreamParticipants().find(p => p.stream.ownerId === ownerId) ?? null;
+    return getStreamParticipants().find(participant => participant.stream.ownerId === ownerId) ?? null;
 }
 
 function findParticipantByStreamId(streamId: string) {
-    return getStreamParticipants().find(p => p.streamId === streamId || p.id === streamId) ?? null;
+    return getStreamParticipants().find(
+        participant => participant.streamId === streamId || participant.id === streamId
+    ) ?? null;
 }
 
-function dispatchSize(streamId: string, size: { width: number; height: number; }, zoom = 1) {
+/**
+ * Builds the fallback ladder for one stream. Source resolves to the streamer's
+ * real source size, and qualities the streamer cannot send are removed.
+ */
+function getLadder(participant: ReturnType<typeof findParticipantByOwner>): QualityRung[] {
+    if (!participant) return [];
+
+    const maxHeight = participant.maxResolution?.height || 2160;
+    const rungs = getAllowedQualities()
+        .filter((quality): quality is RealQuality => quality !== "auto")
+        .map(quality => ({
+            quality,
+            ...getTargetSize(quality, participant.maxResolution),
+        }))
+        .filter(rung => rung.height <= maxHeight + 1)
+        .sort((a, b) => b.height - a.height);
+
+    // Source and a named quality can resolve to the same size. Keep one.
+    return rungs.filter((rung, index) => index === 0 || rung.height < rungs[index - 1].height);
+}
+
+function dispatchSize(streamId: string, size: Size, zoom = 1) {
     // Wait for Discord's own VIDEO_SIZE_UPDATE handler to finish before overriding it.
     queueMicrotask(() => {
         try {
@@ -139,24 +274,108 @@ function dispatchSize(streamId: string, size: { width: number; height: number; }
     });
 }
 
-function applyQuality(ownerId: string) {
+function applyQuality(ownerId: string, reset = false) {
     const participant = findParticipantByOwner(ownerId);
     if (!participant) return;
 
     const streamId = participant.streamId ?? participant.id;
     if (!streamId) return;
 
-    const quality = getQuality();
-    if (quality === "auto") {
+    if (hasAutoQuality()) {
+        qualityIndex.delete(ownerId);
         const last = lastRealSize.get(streamId);
         if (last) dispatchSize(streamId, last, last.zoom ?? 1);
         return;
     }
 
-    dispatchSize(streamId, getTargetSize(quality, participant.maxResolution));
+    const ladder = getLadder(participant);
+    if (ladder.length === 0) return;
+
+    if (reset) qualityIndex.delete(ownerId);
+
+    const index = Math.min(qualityIndex.get(ownerId) ?? 0, ladder.length - 1);
+    qualityIndex.set(ownerId, index);
+    dispatchSize(streamId, ladder[index]);
 }
 
-function applyStreamAudio(ownerId: string, force = false) {
+function getStatsStore(): MediaEngineStatsStoreLike | null {
+    if (statsStore === undefined) {
+        try {
+            statsStore = findStoreLazy("MediaEngineStatsStore") as MediaEngineStatsStoreLike;
+        } catch (error) {
+            logger.warn("Media stats are unavailable; quality fallback will stay on the best quality", error);
+            statsStore = null;
+        }
+    }
+
+    return statsStore ?? null;
+}
+
+function getStreamConnection(ownerId: string) {
+    try {
+        const engine = MediaEngineStore.getMediaEngine();
+        if (!engine?.connections) return null;
+
+        for (const connection of engine.connections) {
+            if (connection.context !== "stream") continue;
+            if ((connection.streamUserId ?? connection.userId) === ownerId) return connection;
+        }
+    } catch (error) {
+        logger.error("Failed to find the stream connection", error);
+    }
+
+    return null;
+}
+
+function getStreamStats(ownerId: string) {
+    const connection = getStreamConnection(ownerId);
+    if (!connection) return null;
+
+    try {
+        return getStatsStore()?.getAccumulatedPerformanceStats(
+            connection.mediaEngineConnectionId,
+            ownerId,
+            "short"
+        ) ?? null;
+    } catch (error) {
+        logger.error("Failed to read stream stats", error);
+        return null;
+    }
+}
+
+function setLocalVolumeDirect(ownerId: string, volume: number) {
+    try {
+        const engine = MediaEngineStore.getMediaEngine();
+        if (!engine?.connections) return;
+
+        for (const connection of engine.connections) {
+            if (connection.context === "stream") connection.setLocalVolume(ownerId, volume);
+        }
+    } catch (error) {
+        logger.error("Failed to set stream volume directly", error);
+    }
+}
+
+function applyStreamVolume(ownerId: string, force = false) {
+    const target = settings.store.streamVolume;
+    if (!force && appliedVolume.get(ownerId) === target) return;
+
+    try {
+        FluxDispatcher.dispatch({
+            type: "AUDIO_SET_LOCAL_VOLUME",
+            context: "stream",
+            userId: ownerId,
+            volume: target,
+        } as any);
+        appliedVolume.set(ownerId, target);
+    } catch (error) {
+        logger.error("Failed to dispatch stream volume", error);
+        setLocalVolumeDirect(ownerId, target);
+        appliedVolume.set(ownerId, target);
+    }
+}
+
+function applyDucking() {
     try {
         const engine = MediaEngineStore.getMediaEngine();
         if (!engine?.connections) return;
@@ -164,55 +383,26 @@ function applyStreamAudio(ownerId: string, force = false) {
         for (const connection of engine.connections) {
             if (connection.context !== "stream") continue;
 
-            try {
-                const target = settings.store.streamVolume;
-                // getLocalVolume returns a multiplier, so 0.18 is Discord's 18% default.
-                const current = connection.getLocalVolume(ownerId);
-
-                let applied = boostedAudio.get(connection);
-                if (!applied) {
-                    applied = new Set();
-                    boostedAudio.set(connection, applied);
-                }
-
-                if (target > 100) {
-                    // Boost once per connection. If the user then lowers the volume
-                    // manually, leave it alone until they change the setting again.
-                    if (force || !applied.has(ownerId) || Math.abs(current - 0.18) < 0.001) {
-                        if (Math.abs(current * 100 - target) > 0.5) {
-                            connection.setLocalVolume(ownerId, target);
-                        }
-                        applied.add(ownerId);
-                    }
-                } else if (force) {
-                    // The user changed the setting back to 100%, so undo a boost.
-                    if (Math.abs(current * 100 - target) > 0.5) {
-                        connection.setLocalVolume(ownerId, target);
-                    }
-                    applied.add(ownerId);
-                } else if (Math.abs(current - 0.18) < 0.001) {
-                    // At 100%, only replace Discord's 18% stream default.
-                    connection.setLocalVolume(ownerId, 100);
-                }
-
+            if (settings.store.preventDucking) {
                 // attenuationFactor is (100 - value) / 100, so 0 disables ducking.
-                if (settings.store.preventDucking) {
-                    if (connection.isAttenuating()) {
-                        connection.setAttenuation(0, false, false);
-                        duckingFixed.add(connection);
-                    }
-                } else if (duckingFixed.has(connection)) {
-                    // Restore Discord's default when the option is turned back off.
-                    connection.setAttenuation(50, false, true);
-                    duckingFixed.delete(connection);
+                if (connection.isAttenuating()) {
+                    connection.setAttenuation(0, false, false);
+                    duckingFixed.add(connection);
                 }
-            } catch (error) {
-                logger.error("Failed to adjust stream audio", error);
+            } else if (duckingFixed.has(connection)) {
+                // Restore Discord's default when the option is turned back off.
+                connection.setAttenuation(50, false, true);
+                duckingFixed.delete(connection);
             }
         }
     } catch (error) {
-        logger.error("Failed to reach the media engine", error);
+        logger.error("Failed to adjust stream ducking", error);
     }
+}
+
+function applyStreamAudio(ownerId: string, force = false) {
+    applyStreamVolume(ownerId, force);
+    applyDucking();
 }
 
 function onVideoSizeUpdate(event: VideoSizeEvent) {
@@ -221,7 +411,11 @@ function onVideoSizeUpdate(event: VideoSizeEvent) {
     const { dimensions } = event;
     if (!dimensions?.width || !dimensions?.height) return;
 
-    lastRealSize.set(event.streamId, { width: dimensions.width, height: dimensions.height, zoom: event.zoom });
+    lastRealSize.set(event.streamId, {
+        width: dimensions.width,
+        height: dimensions.height,
+        zoom: event.zoom,
+    });
 
     const participant = findParticipantByStreamId(event.streamId);
     if (!participant) return;
@@ -229,24 +423,93 @@ function onVideoSizeUpdate(event: VideoSizeEvent) {
     const ownerId = participant.stream.ownerId;
     applyStreamAudio(ownerId);
 
-    const quality = getQuality();
-    if (quality === "auto") return;
+    if (hasAutoQuality()) return;
 
-    const target = getTargetSize(quality, participant.maxResolution);
+    const ladder = getLadder(participant);
+    if (ladder.length === 0) return;
+
+    const index = Math.min(qualityIndex.get(ownerId) ?? 0, ladder.length - 1);
+    const target = ladder[index];
     const zoomChanged = event.zoom != null && event.zoom !== 1;
     if (dimensions.width !== target.width || dimensions.height !== target.height || zoomChanged) {
         dispatchSize(event.streamId, target);
     }
 }
 
+function monitorQuality() {
+    if (hasAutoQuality()) return;
+
+    const now = Date.now();
+
+    for (const participant of getStreamParticipants()) {
+        const ownerId = participant.stream.ownerId;
+        const ladder = getLadder(participant);
+        if (ladder.length < 2) continue;
+
+        let index = Math.min(qualityIndex.get(ownerId) ?? 0, ladder.length - 1);
+        const current = ladder[index];
+        const stats = getStreamStats(ownerId);
+
+        if (!stats || (stats.numDatapoints ?? 0) < 2) continue;
+
+        const packetLoss = stats.packetLossRate ?? 0;
+        const height = stats.resolution ?? 0;
+        const frameRate = stats.frameRate ?? 0;
+        const isBad = packetLoss > 0.06
+            || (height > 0 && height < current.height * 0.7)
+            || (frameRate > 0 && frameRate < 10);
+
+        const lastChange = lastQualityChange.get(ownerId) ?? 0;
+
+        if (isBad) {
+            goodSince.delete(ownerId);
+
+            if (index < ladder.length - 1 && now - lastChange > 5_000) {
+                index++;
+                qualityIndex.set(ownerId, index);
+                lastQualityChange.set(ownerId, now);
+                applyQuality(ownerId);
+                logger.info(`Connection is struggling; stream quality dropped to ${ladder[index].quality}`);
+            }
+
+            continue;
+        }
+
+        if (!goodSince.has(ownerId)) goodSince.set(ownerId, now);
+
+        if (
+            index > 0
+            && now - lastChange > 15_000
+            && now - (goodSince.get(ownerId) ?? now) > 10_000
+        ) {
+            index--;
+            qualityIndex.set(ownerId, index);
+            lastQualityChange.set(ownerId, now);
+            goodSince.delete(ownerId);
+            applyQuality(ownerId);
+            logger.info(`Connection is stable; stream quality raised to ${ladder[index].quality}`);
+        }
+    }
+}
+
+function resetQualityState() {
+    qualityIndex.clear();
+    lastQualityChange.clear();
+    goodSince.clear();
+    reapplyAll();
+}
+
 function reapplyAll() {
     for (const participant of getStreamParticipants()) {
-        applyQuality(participant.stream.ownerId);
-        applyStreamAudio(participant.stream.ownerId);
+        const ownerId = participant.stream.ownerId;
+        applyQuality(ownerId, true);
+        applyStreamAudio(ownerId, true);
     }
 }
 
 function reapplyVolume() {
+    appliedVolume.clear();
+
     for (const participant of getStreamParticipants()) {
         applyStreamAudio(participant.stream.ownerId, true);
     }
@@ -258,27 +521,25 @@ const streamContextPatch: NavContextMenuPatchCallback = (children, props: { stre
 
     applyStreamAudio(ownerId);
 
-    const current = getQuality();
+    const selected = getAllowedQualities();
 
     children.push(
         <Menu.MenuSeparator />,
         <Menu.MenuItem
             id="viewer-stream-quality"
-            label="Stream Quality"
+            label={`Stream Quality (${describeQualities(selected)})`}
         >
             {QUALITY_OPTIONS.map(option => (
-                <Menu.MenuRadioItem
+                <Menu.MenuCheckboxItem
                     key={option.value}
                     id={`viewer-stream-quality-${option.value}`}
-                    group="viewer-stream-quality"
                     label={option.label}
-                    checked={current === option.value}
+                    checked={selected.includes(option.value)}
                     action={() => {
-                        // One saved choice: the menu updates the same setting used
-                        // for every stream, so it is reused after a restart.
-                        settings.store.defaultQuality = option.value;
-                        applyQuality(ownerId);
-                        showToast({ text: `Stream quality saved: ${option.label}` });
+                        const next = toggleQuality(selected, option.value);
+                        settings.store.allowedQualities = next;
+                        resetQualityState();
+                        showToast({ text: `Allowed stream quality: ${describeQualities(next)}` });
                     }}
                 />
             ))}
@@ -288,7 +549,7 @@ const streamContextPatch: NavContextMenuPatchCallback = (children, props: { stre
 
 export default definePlugin({
     name: "ViewerStream",
-    description: "Choose the quality you watch a stream at, boost stream audio, and stop Discord from ducking it.",
+    description: "Choose which stream qualities you allow, fall back automatically on a bad connection, boost stream audio, and stop Discord from ducking it.",
     tags: ["Voice", "Media"],
     authors: [{ name: "achrafguemati", id: 1566179859367989291n }],
     settings,
@@ -299,17 +560,28 @@ export default definePlugin({
 
     start() {
         FluxDispatcher.subscribe("VIDEO_SIZE_UPDATE" as any, onVideoSizeUpdate as any);
-        SettingsStore.addChangeListener("plugins.ViewerStream.defaultQuality", reapplyAll);
+        SettingsStore.addChangeListener("plugins.ViewerStream.allowedQualities", resetQualityState);
         SettingsStore.addChangeListener("plugins.ViewerStream.streamVolume", reapplyVolume);
-        SettingsStore.addChangeListener("plugins.ViewerStream.preventDucking", reapplyAll);
+        SettingsStore.addChangeListener("plugins.ViewerStream.preventDucking", applyDucking);
+
+        qualityTimer = setInterval(monitorQuality, 3_000);
     },
 
     stop() {
         FluxDispatcher.unsubscribe("VIDEO_SIZE_UPDATE" as any, onVideoSizeUpdate as any);
-        SettingsStore.removeChangeListener("plugins.ViewerStream.defaultQuality", reapplyAll);
+        SettingsStore.removeChangeListener("plugins.ViewerStream.allowedQualities", resetQualityState);
         SettingsStore.removeChangeListener("plugins.ViewerStream.streamVolume", reapplyVolume);
-        SettingsStore.removeChangeListener("plugins.ViewerStream.preventDucking", reapplyAll);
+        SettingsStore.removeChangeListener("plugins.ViewerStream.preventDucking", applyDucking);
 
+        if (qualityTimer) {
+            clearInterval(qualityTimer);
+            qualityTimer = null;
+        }
+
+        qualityIndex.clear();
+        lastQualityChange.clear();
+        goodSince.clear();
         lastRealSize.clear();
+        appliedVolume.clear();
     },
 });

@@ -7,9 +7,9 @@ A Vencord userplugin that lets you choose which stream qualities you allow and b
 
 ## Download
 
-[![Download install.bat](https://img.shields.io/badge/Download-install.bat-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/achrafguemati/ViewerStream/raw/master/install.bat)
+[![Download install.bat](https://img.shields.io/badge/Download-install.bat-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/achrafguemati/ViewerStream/releases/latest/download/install.bat)
 
-Click the button to download `install.bat`. The installer downloads the plugin files automatically, so you do not need to download a ZIP or extract anything. If your browser opens the file instead of saving it, right-click the link and choose **Save link as**.
+Click the button to download `install.bat` from the latest release. The installer downloads the plugin files automatically, so you do not need to download a ZIP or extract anything. If your browser opens the file instead of saving it, right-click the link and choose **Save link as**.
 
 ## How to run (Windows)
 

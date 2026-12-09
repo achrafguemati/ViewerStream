@@ -6,6 +6,28 @@ set "PLUGIN_NAME=viewerStream"
 set "SCRIPT_DIR=%~dp0"
 set "PLUGIN_SRC=%SCRIPT_DIR%%PLUGIN_NAME%"
 
+if exist "%PLUGIN_SRC%\index.tsx" goto :have_plugin
+
+echo Downloading ViewerStream...
+set "BOOTSTRAP=%TEMP%\viewerstream-bootstrap"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $dir=Join-Path $env:TEMP 'viewerstream-bootstrap'; if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }; New-Item -ItemType Directory -Path $dir | Out-Null; $zip=Join-Path $env:TEMP 'viewerstream.zip'; Invoke-WebRequest 'https://github.com/achrafguemati/ViewerStream/archive/HEAD.zip' -OutFile $zip; Expand-Archive $zip -DestinationPath $dir -Force"
+if errorlevel 1 (
+    echo.
+    echo Download failed. Check your internet connection and try again.
+    pause
+    exit /b 1
+)
+for /d %%D in ("%BOOTSTRAP%\*") do (
+    call "%%~fD\install.bat" %*
+    if errorlevel 1 exit /b 1
+    exit /b 0
+)
+echo.
+echo Could not find the downloaded files.
+pause
+exit /b 1
+
+:have_plugin
 echo ==========================================
 echo   ViewerStream - Vencord plugin installer
 echo ==========================================
@@ -78,11 +100,25 @@ if errorlevel 1 (
 
 where pnpm >nul 2>nul
 if errorlevel 1 (
+    where corepack >nul 2>nul
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] pnpm was not found.
+        echo Install Node.js 18 or newer, then run: corepack enable
+        echo Or install pnpm with: npm install -g pnpm
+        goto :fail
+    )
     echo.
-    echo [ERROR] pnpm was not found.
-    echo Run: corepack enable
-    echo Or install it with: npm install -g pnpm
-    goto :fail
+    echo Enabling pnpm through corepack...
+    call corepack enable
+    where pnpm >nul 2>nul
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] pnpm is still not available.
+        echo Run: corepack enable
+        echo Then run this installer again.
+        goto :fail
+    )
 )
 
 pushd "!VENCORD_DIR!"

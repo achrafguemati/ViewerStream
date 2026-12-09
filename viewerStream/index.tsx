@@ -106,15 +106,25 @@ interface MediaEngineStatsStoreLike {
 
 /** The browser media engine plays stream audio through a plain <audio> element. */
 interface StreamAudioOutput {
+    id?: string;
     audioElement?: HTMLAudioElement;
     audioContext?: AudioContext;
+    stream?: MediaStream;
     sinkId?: string | null;
+    _mute?: boolean;
+    _volume?: number;
+    updateAudioElement?: (this: StreamAudioOutput) => void;
 }
 
 interface StreamGainGraph {
     context: AudioContext;
-    source: MediaElementAudioSourceNode;
+    source: MediaStreamAudioSourceNode;
     gain: GainNode;
+    output: StreamAudioOutput;
+    ownerId: string;
+    track: MediaStreamTrack;
+    originalUpdate: (this: StreamAudioOutput) => void;
+    originalSinkId?: string;
     sinkId?: string | null;
 }
 
@@ -133,7 +143,7 @@ const appliedConnection = new Map<string, object | null>();
 /** Last time volume was applied, so video size events cannot spam the dispatcher. */
 const lastVolumeAttempt = new Map<string, number>();
 /** Web Audio graphs used to boost stream audio past the browser's 100% limit. */
-const streamGains = new WeakMap<object, StreamGainGraph>();
+const streamGains = new Map<StreamAudioOutput, StreamGainGraph>();
 /** Stream connections whose ducking we disabled, so it can be restored. */
 const duckingFixed = new WeakSet<object>();
 
@@ -422,42 +432,159 @@ function applyStreamVolume(ownerId: string, force = false) {
     }
 }
 
+function teardownStreamGain(output: StreamAudioOutput) {
+    const graph = streamGains.get(output);
+    if (!graph) return;
+
+    streamGains.delete(output);
+
+    try {
+        graph.source.disconnect();
+        graph.gain.disconnect();
+    } catch { }
+
+    try {
+        output.updateAudioElement = graph.originalUpdate;
+        graph.originalUpdate.call(output);
+    } catch { }
+
+    // Discord's audio context is shared, so put its output device back.
+    const setSinkId = (graph.context as any).setSinkId;
+    if (graph.sinkId !== undefined && typeof setSinkId === "function") {
+        void setSinkId.call(graph.context, graph.originalSinkId ?? "").catch(() => { });
+    }
+}
+
+function teardownAllStreamGains() {
+    for (const output of [...streamGains.keys()]) {
+        teardownStreamGain(output);
+    }
+}
+
+function updateStreamGain(output: StreamAudioOutput) {
+    const graph = streamGains.get(output);
+    if (!graph) return;
+
+    // The gain node is the boost. Discord's slider still mutes at 0, but its
+    // intermediate values must not scale the boost down.
+    const muted = output._mute || output._volume === 0;
+    graph.gain.gain.value = muted ? 0 : settings.store.streamVolume / 100;
+}
+
+function applyStreamSink(graph: StreamGainGraph) {
+    const sinkId = graph.output.sinkId;
+    const currentSink = (graph.context as any).sinkId as string | undefined;
+    if (!sinkId || sinkId === currentSink || sinkId === graph.sinkId) return;
+
+    graph.sinkId = sinkId;
+    const setSinkId = (graph.context as any).setSinkId;
+    if (typeof setSinkId !== "function") {
+        logger.warn("AudioContext.setSinkId is unavailable; stream boost uses the default output");
+        return;
+    }
+
+    void setSinkId.call(graph.context, sinkId === "default" ? "" : sinkId).catch((error: unknown) => {
+        logger.warn("Failed to route stream boost to the output device", error);
+    });
+}
+
+function pruneStreamGains() {
+    for (const [output, graph] of streamGains) {
+        const connection = getStreamConnection(graph.ownerId) as any;
+        const outputs = Object.values(connection?.outputs ?? {}) as StreamAudioOutput[];
+        if (!outputs.includes(output)) teardownStreamGain(output);
+    }
+}
+
 function applyStreamGain(ownerId: string) {
     const target = settings.store.streamVolume;
     const connection = getStreamConnection(ownerId) as any;
-    const output = (connection?.outputs?.[ownerId]
-        ?? Object.values(connection?.outputs ?? {}).find((o: any) => o?.audioElement)) as StreamAudioOutput | undefined;
-    const audioElement = output?.audioElement;
-    const context = output?.audioContext;
-    if (!audioElement || !context) return;
+    const outputs = (connection?.outputs ?? {}) as Record<string, StreamAudioOutput>;
+    const outputKeys = Object.keys(outputs);
 
-    let graph = streamGains.get(output!);
+    // Stream outputs are keyed by user id. Only use a single output as a
+    // fallback, and never touch outputs from a voice connection.
+    const output = outputs[ownerId] ?? (outputKeys.length === 1 ? outputs[outputKeys[0]] : undefined);
+
+    if (!output) {
+        for (const [graphOutput, graph] of streamGains) {
+            if (graph.ownerId === ownerId) teardownStreamGain(graphOutput);
+        }
+        return;
+    }
+
+    const audioElement = output.audioElement;
+    const context = output.audioContext;
+    const stream = output.stream;
+    const originalUpdate = output.updateAudioElement;
+    if (!audioElement || !context || !stream || !originalUpdate) return;
+
+    if (target <= 100) {
+        teardownStreamGain(output);
+        return;
+    }
+
+    // Never mute the element until the stream actually has audio.
+    const audioTrack = stream.getAudioTracks()[0];
+    if (!audioTrack) return;
+
+    let graph = streamGains.get(output);
+    if (graph && graph.track !== audioTrack) {
+        // Discord replaced the audio track; the old source node is silent now.
+        teardownStreamGain(output);
+        graph = undefined;
+    }
+
     if (!graph) {
         try {
-            const source = context.createMediaElementSource(audioElement);
+            const source = context.createMediaStreamSource(stream);
             const gain = context.createGain();
             source.connect(gain).connect(context.destination);
-            graph = { context, source, gain, sinkId: output!.sinkId };
-            streamGains.set(output!, graph);
-            logger.info("Stream volume booster attached");
+
+            // Discord plays the stream through this <audio> element. Silence it
+            // and play the same MediaStream through the gain node instead.
+            output.updateAudioElement = () => {
+                originalUpdate.call(output);
+                audioElement.volume = 0;
+                updateStreamGain(output);
+            };
+
+            graph = {
+                context,
+                source,
+                gain,
+                output,
+                ownerId,
+                track: audioTrack,
+                originalUpdate,
+                originalSinkId: (context as any).sinkId,
+                sinkId: undefined,
+            };
+            streamGains.set(output, graph);
+            logger.info(`Stream volume booster attached for ${ownerId}`);
         } catch (error) {
             logger.error("Failed to attach stream volume booster", error);
             return;
         }
     }
 
-    // The browser audio element is capped at 100%; the gain node lifts it above that.
-    graph.gain.gain.value = target > 100 ? target / 100 : 1;
-    if (graph.context.state === "suspended") void graph.context.resume();
+    const activeGraph = graph;
+    audioElement.volume = 0;
+    updateStreamGain(output);
 
-    // Keep Discord's output device when the browser supports routing a context.
-    if (output!.sinkId && graph.sinkId !== output!.sinkId) {
-        graph.sinkId = output!.sinkId;
-        const setSinkId = (graph.context as any).setSinkId;
-        if (typeof setSinkId === "function") {
-            void setSinkId.call(graph.context, output!.sinkId).catch(() => {});
-        }
+    if (activeGraph.context.state === "suspended") {
+        void activeGraph.context.resume().then(() => {
+            if (activeGraph.context.state !== "running" && streamGains.get(output) === activeGraph) {
+                logger.warn("Stream volume booster could not start; restoring normal stream audio");
+                teardownStreamGain(output);
+            }
+        }).catch((error: unknown) => {
+            logger.warn("Failed to start the stream volume booster", error);
+            teardownStreamGain(output);
+        });
     }
+
+    applyStreamSink(activeGraph);
 }
 
 function applyDucking() {
@@ -495,6 +622,8 @@ function applyStreamAudioAll() {
     for (const participant of getStreamParticipants()) {
         applyStreamAudio(participant.stream.ownerId);
     }
+
+    pruneStreamGains();
 }
 
 function onVideoSizeUpdate(event: VideoSizeEvent) {
@@ -694,6 +823,7 @@ export default definePlugin({
             qualityTimer = null;
         }
 
+        teardownAllStreamGains();
         qualityIndex.clear();
         lastQualityChange.clear();
         goodSince.clear();

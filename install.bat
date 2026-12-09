@@ -1,0 +1,124 @@
+@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+title ViewerStream Installer
+
+set "PLUGIN_NAME=viewerStream"
+set "SCRIPT_DIR=%~dp0"
+set "PLUGIN_SRC=%SCRIPT_DIR%%PLUGIN_NAME%"
+
+echo ==========================================
+echo   ViewerStream - Vencord plugin installer
+echo ==========================================
+echo.
+
+if not exist "%PLUGIN_SRC%\index.tsx" (
+    echo [ERROR] Could not find "%PLUGIN_SRC%\index.tsx".
+    echo Extract the whole repository, then run install.bat again.
+    goto :fail
+)
+
+if defined VENCORD_DIR goto :have_dir
+
+for %%D in (
+    "%USERPROFILE%\Vencord"
+    "%USERPROFILE%\Documents\Vencord"
+    "%USERPROFILE%\Desktop\Vencord"
+    "%USERPROFILE%\Downloads\Vencord"
+    "C:\Vencord"
+) do (
+    if not defined VENCORD_DIR if exist "%%~D\src\userplugins" set "VENCORD_DIR=%%~D"
+)
+
+if defined VENCORD_DIR (
+    echo Found a Vencord source folder:
+    echo   "!VENCORD_DIR!"
+    set /p "CONFIRM=Use this folder? [Y/n]: "
+    if /i "!CONFIRM!"=="n" set "VENCORD_DIR="
+)
+
+:have_dir
+if not defined VENCORD_DIR (
+    echo Enter the full path to your Vencord source folder.
+    echo Example: C:\Users\you\Vencord
+    set /p "VENCORD_DIR=Path: "
+)
+
+set "VENCORD_DIR=!VENCORD_DIR:"=!"
+
+if not exist "!VENCORD_DIR!\src\userplugins" (
+    echo.
+    echo [ERROR] "!VENCORD_DIR!\src\userplugins" was not found.
+    echo Make sure this is the Vencord source folder, not the Vencord data folder.
+    goto :fail
+)
+
+if not exist "!VENCORD_DIR!\package.json" (
+    echo.
+    echo [ERROR] "!VENCORD_DIR!\package.json" was not found.
+    echo Point the installer at the folder where you cloned the Vencord source.
+    goto :fail
+)
+
+echo.
+echo Installing ViewerStream into:
+echo   "!VENCORD_DIR!\src\userplugins\%PLUGIN_NAME%"
+xcopy "%PLUGIN_SRC%\*" "!VENCORD_DIR!\src\userplugins\%PLUGIN_NAME%\" /E /I /Y >nul
+if errorlevel 1 (
+    echo [ERROR] Could not copy the plugin files.
+    goto :fail
+)
+
+where node >nul 2>nul
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Node.js was not found.
+    echo Install Node.js from https://nodejs.org/ and run this installer again.
+    goto :fail
+)
+
+where pnpm >nul 2>nul
+if errorlevel 1 (
+    echo.
+    echo [ERROR] pnpm was not found.
+    echo Run: corepack enable
+    echo Or install it with: npm install -g pnpm
+    goto :fail
+)
+
+pushd "!VENCORD_DIR!"
+if not exist "node_modules" (
+    echo.
+    echo Installing Vencord dependencies...
+    call pnpm install
+    if errorlevel 1 (
+        popd
+        echo.
+        echo [ERROR] pnpm install failed.
+        goto :fail
+    )
+)
+
+echo.
+echo Building Vencord...
+call pnpm build
+set "BUILD_RESULT=!ERRORLEVEL!"
+popd
+
+if not "!BUILD_RESULT!"=="0" (
+    echo.
+    echo [ERROR] The Vencord build failed. Scroll up for the error.
+    goto :fail
+)
+
+echo.
+echo Done - the plugin is installed and Vencord was rebuilt.
+echo Fully quit Discord from the tray icon, reopen it, then enable
+echo ViewerStream in Vencord -^> Plugins.
+echo.
+pause
+exit /b 0
+
+:fail
+echo.
+pause
+exit /b 1

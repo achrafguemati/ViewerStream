@@ -11,23 +11,30 @@ A Vencord plugin for watching Discord streams the way you want.
 - **Stream volume boost** - Discord plays stream audio at 18% by default. Raise it to 100% or boost it up to 500%.
 - **No audio ducking** - stops Discord from lowering stream audio when other people speak.
 
-## Install
+## Install (Windows)
 
-1. Install [Vencord](https://vencord.dev/) for Discord desktop.
-2. Copy the `viewerStream` folder into your Vencord source at:
+1. Install [Vencord](https://vencord.dev/) from source. The plugin has to be built into Vencord, so you need the source folder (the one containing `package.json` and `src\userplugins`).
+2. Download this repository: click **Code → Download ZIP** and extract it.
+3. Double-click **`install.bat`**.
+4. If the installer does not find your Vencord folder automatically, paste its path when asked.
+5. The installer copies `viewerStream` into `Vencord/src/userplugins` and runs `pnpm build`.
+6. Fully quit Discord from the tray icon (not just close the window), reopen it, and enable **ViewerStream** in **Vencord → Plugins**.
 
-   ```
-   Vencord/src/userplugins/viewerStream
-   ```
+### Manual install
 
-3. Build Vencord:
+1. Copy the `viewerStream` folder into `Vencord/src/userplugins/viewerStream`.
+2. In the Vencord folder run:
 
    ```bash
    pnpm install
    pnpm build
    ```
 
-4. Restart Discord and enable **ViewerStream** in **Vencord → Plugins**.
+3. Restart Discord and enable **ViewerStream**.
+
+### Updating
+
+Download the new version and run `install.bat` again. It overwrites the plugin folder and rebuilds Vencord.
 
 ## Usage
 

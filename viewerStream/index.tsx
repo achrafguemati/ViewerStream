@@ -20,6 +20,7 @@ import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings, SettingsStore } from "@api/Settings";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
+import { debounce } from "@shared/debounce";
 import { Logger } from "@utils/Logger";
 import definePlugin, { makeRange, OptionType, PluginSettingComponentProps } from "@utils/types";
 import { findStoreLazy } from "@webpack";
@@ -103,6 +104,20 @@ interface MediaEngineStatsStoreLike {
     ): PerformanceStats | null;
 }
 
+/** The browser media engine plays stream audio through a plain <audio> element. */
+interface StreamAudioOutput {
+    audioElement?: HTMLAudioElement;
+    audioContext?: AudioContext;
+    sinkId?: string | null;
+}
+
+interface StreamGainGraph {
+    context: AudioContext;
+    source: MediaElementAudioSourceNode;
+    gain: GainNode;
+    sinkId?: string | null;
+}
+
 /** Quality currently used for each stream owner, as an index into that stream's ladder. */
 const qualityIndex = new Map<string, number>();
 /** When the last automatic quality change happened, for cooldowns. */
@@ -113,6 +128,12 @@ const goodSince = new Map<string, number>();
 const lastRealSize = new Map<string, Size & { zoom?: number; }>();
 /** Volume already sent for each stream owner, so we do not spam the dispatcher. */
 const appliedVolume = new Map<string, number>();
+/** The stream connection the volume was last sent to, so it is reapplied when Discord recreates it. */
+const appliedConnection = new Map<string, object | null>();
+/** Last time volume was applied, so video size events cannot spam the dispatcher. */
+const lastVolumeAttempt = new Map<string, number>();
+/** Web Audio graphs used to boost stream audio past the browser's 100% limit. */
+const streamGains = new WeakMap<object, StreamGainGraph>();
 /** Stream connections whose ducking we disabled, so it can be restored. */
 const duckingFixed = new WeakSet<object>();
 
@@ -358,20 +379,84 @@ function setLocalVolumeDirect(ownerId: string, volume: number) {
 
 function applyStreamVolume(ownerId: string, force = false) {
     const target = settings.store.streamVolume;
-    if (!force && appliedVolume.get(ownerId) === target) return;
+    const connection = getStreamConnection(ownerId);
+
+    // Also reapply when Discord replaces the connection or resets the stored volume.
+    // Native connections store the percent, web connections store the multiplier.
+    const storedVolume = connection?.localVolumes?.[ownerId];
+    const volumeIsSet = !connection || storedVolume === target || storedVolume === target / 100;
+    if (
+        !force
+        && appliedVolume.get(ownerId) === target
+        && appliedConnection.get(ownerId) === (connection ?? null)
+        && volumeIsSet
+    ) {
+        return;
+    }
+
+    // Video size updates can fire many times per second.
+    const now = Date.now();
+    if (!force && now - (lastVolumeAttempt.get(ownerId) ?? 0) < 1_000) return;
 
     try {
+        lastVolumeAttempt.set(ownerId, now);
         FluxDispatcher.dispatch({
             type: "AUDIO_SET_LOCAL_VOLUME",
             context: "stream",
             userId: ownerId,
             volume: target,
         } as any);
+
+        // Dispatch is the normal path. Calling the connection directly makes sure
+        // the volume lands even if no reducer listener picked the event up.
+        connection?.setLocalVolume(ownerId, target);
+
         appliedVolume.set(ownerId, target);
+        appliedConnection.set(ownerId, connection ?? null);
+        logger.info(`Stream volume set to ${target}%`);
     } catch (error) {
         logger.error("Failed to dispatch stream volume", error);
         setLocalVolumeDirect(ownerId, target);
         appliedVolume.set(ownerId, target);
+        appliedConnection.set(ownerId, connection ?? null);
+    }
+}
+
+function applyStreamGain(ownerId: string) {
+    const target = settings.store.streamVolume;
+    const connection = getStreamConnection(ownerId) as any;
+    const output = (connection?.outputs?.[ownerId]
+        ?? Object.values(connection?.outputs ?? {}).find((o: any) => o?.audioElement)) as StreamAudioOutput | undefined;
+    const audioElement = output?.audioElement;
+    const context = output?.audioContext;
+    if (!audioElement || !context) return;
+
+    let graph = streamGains.get(output!);
+    if (!graph) {
+        try {
+            const source = context.createMediaElementSource(audioElement);
+            const gain = context.createGain();
+            source.connect(gain).connect(context.destination);
+            graph = { context, source, gain, sinkId: output!.sinkId };
+            streamGains.set(output!, graph);
+            logger.info("Stream volume booster attached");
+        } catch (error) {
+            logger.error("Failed to attach stream volume booster", error);
+            return;
+        }
+    }
+
+    // The browser audio element is capped at 100%; the gain node lifts it above that.
+    graph.gain.gain.value = target > 100 ? target / 100 : 1;
+    if (graph.context.state === "suspended") void graph.context.resume();
+
+    // Keep Discord's output device when the browser supports routing a context.
+    if (output!.sinkId && graph.sinkId !== output!.sinkId) {
+        graph.sinkId = output!.sinkId;
+        const setSinkId = (graph.context as any).setSinkId;
+        if (typeof setSinkId === "function") {
+            void setSinkId.call(graph.context, output!.sinkId).catch(() => {});
+        }
     }
 }
 
@@ -402,7 +487,14 @@ function applyDucking() {
 
 function applyStreamAudio(ownerId: string, force = false) {
     applyStreamVolume(ownerId, force);
+    applyStreamGain(ownerId);
     applyDucking();
+}
+
+function applyStreamAudioAll() {
+    for (const participant of getStreamParticipants()) {
+        applyStreamAudio(participant.stream.ownerId);
+    }
 }
 
 function onVideoSizeUpdate(event: VideoSizeEvent) {
@@ -509,6 +601,8 @@ function reapplyAll() {
 
 function reapplyVolume() {
     appliedVolume.clear();
+    appliedConnection.clear();
+    lastVolumeAttempt.clear();
 
     for (const participant of getStreamParticipants()) {
         applyStreamAudio(participant.stream.ownerId, true);
@@ -525,6 +619,23 @@ const streamContextPatch: NavContextMenuPatchCallback = (children, props: { stre
 
     children.push(
         <Menu.MenuSeparator />,
+        <Menu.MenuControlItem
+            id="viewer-stream-boost"
+            label="Stream Boost"
+            control={(props, ref) => (
+                <Menu.MenuSliderControl
+                    ref={ref}
+                    {...props}
+                    minValue={100}
+                    maxValue={500}
+                    value={settings.store.streamVolume}
+                    onChange={debounce((value: number) => {
+                        settings.store.streamVolume = value;
+                    }, 100)}
+                    renderValue={(value: number) => `${value}%`}
+                />
+            )}
+        />,
         <Menu.MenuItem
             id="viewer-stream-quality"
             label={`Stream Quality (${describeQualities(selected)})`}
@@ -564,7 +675,12 @@ export default definePlugin({
         SettingsStore.addChangeListener("plugins.ViewerStream.streamVolume", reapplyVolume);
         SettingsStore.addChangeListener("plugins.ViewerStream.preventDucking", applyDucking);
 
-        qualityTimer = setInterval(monitorQuality, 3_000);
+        qualityTimer = setInterval(() => {
+            // Apply audio on every tick so streams that started before the plugin
+            // had a connection still get the saved volume.
+            applyStreamAudioAll();
+            monitorQuality();
+        }, 3_000);
     },
 
     stop() {
@@ -583,5 +699,7 @@ export default definePlugin({
         goodSince.clear();
         lastRealSize.clear();
         appliedVolume.clear();
+        appliedConnection.clear();
+        lastVolumeAttempt.clear();
     },
 });

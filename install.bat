@@ -93,9 +93,28 @@ if errorlevel 1 (
 where node >nul 2>nul
 if errorlevel 1 (
     echo.
-    echo [ERROR] Node.js was not found.
-    echo Install Node.js from https://nodejs.org/ and run this installer again.
-    goto :fail
+    echo Node.js was not found. Downloading a portable copy...
+    set "NODE_PATH_FILE=%TEMP%\vencord-node-path.txt"
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\ensure-node.ps1" > "!NODE_PATH_FILE!" 2>nul
+    if errorlevel 1 (
+        echo [ERROR] Node.js could not be installed. Check your internet connection.
+        goto :fail
+    )
+    set "NODE_DIR="
+    set "PNPM_DIR="
+    for /f "usebackq delims=" %%A in ("!NODE_PATH_FILE!") do (
+        if not defined NODE_DIR (
+            set "NODE_DIR=%%A"
+        ) else (
+            set "PNPM_DIR=%%A"
+        )
+    )
+    del "!NODE_PATH_FILE!" >nul 2>nul
+    if not defined NODE_DIR (
+        echo [ERROR] Node.js could not be installed.
+        goto :fail
+    )
+    set "PATH=!NODE_DIR!;!PNPM_DIR!;!PATH!"
 )
 
 where pnpm >nul 2>nul

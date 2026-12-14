@@ -19,7 +19,7 @@ Click the button to download `install.bat` from the latest release. The installe
 4. It copies `viewerStream` into `Vencord/src/userplugins` and runs `pnpm build`. If `node_modules` is missing, it runs `pnpm install` first.
 5. Fully quit Discord from the tray icon (not just close the window), reopen it, and enable **ViewerStream** in **Settings → Vencord → Plugins**.
 
-Requirements: Windows, a Vencord checkout built from source, Node.js 18+, and pnpm. If pnpm is missing, the installer tries to enable it with corepack.
+Requirements: Windows and a Vencord checkout built from source. Node.js is downloaded automatically if it is missing, and pnpm is installed or enabled automatically.
 
 ## What this version changes
 

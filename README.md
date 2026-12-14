@@ -52,10 +52,11 @@ You can change the allowed qualities and the stream volume from the plugin setti
 
 ### Manual install
 
+1. Download the repository ZIP from GitHub and copy the `viewerStream` folder into `Vencord/src/userplugins/viewerStream`
+2. Run:
+
 ```bash
-cd Vencord/src/userplugins
-git clone https://github.com/achrafguemati/ViewerStream viewerStream
-cd ../..
+cd Vencord
 pnpm install
 pnpm build
 ```
@@ -64,7 +65,7 @@ Fully quit Discord, start it again, then enable **ViewerStream** in **Settings â
 
 ### Updating
 
-Download `install.bat` again and run it, or pull the latest repository into `Vencord/src/userplugins/viewerStream` and run `pnpm build`. The installer overwrites the old plugin folder.
+Download `install.bat` again and run it, or replace the `viewerStream` folder with the latest repository contents and run `pnpm build`. The installer overwrites the old plugin folder.
 
 ## Troubleshooting
 

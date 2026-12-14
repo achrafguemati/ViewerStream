@@ -136,6 +136,8 @@ if not exist "node_modules" (
 
 echo.
 echo Building Vencord...
+set "VENCORD_HASH=unknown"
+set "VENCORD_REMOTE=Vendicated/Vencord"
 call pnpm build
 set "BUILD_RESULT=!ERRORLEVEL!"
 popd

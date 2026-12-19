@@ -146,6 +146,8 @@ const lastVolumeAttempt = new Map<string, number>();
 const streamGains = new Map<StreamAudioOutput, StreamGainGraph>();
 /** Stream connections whose ducking we disabled, so it can be restored. */
 const duckingFixed = new WeakSet<object>();
+/** Stream owners whose synced volume was reset to remove old >100% boost values. */
+const syncedVolumeRepaired = new Set<string>();
 
 let qualityTimer: ReturnType<typeof setInterval> | null = null;
 let statsStore: MediaEngineStatsStoreLike | null | undefined;
@@ -387,6 +389,15 @@ function setLocalVolumeDirect(ownerId: string, volume: number) {
     }
 }
 
+function dispatchLocalVolume(ownerId: string, volume: number) {
+    FluxDispatcher.dispatch({
+        type: "AUDIO_SET_LOCAL_VOLUME",
+        context: "stream",
+        userId: ownerId,
+        volume,
+    } as any);
+}
+
 function applyStreamVolume(ownerId: string, force = false) {
     const target = settings.store.streamVolume;
     const connection = getStreamConnection(ownerId);
@@ -410,16 +421,23 @@ function applyStreamVolume(ownerId: string, force = false) {
 
     try {
         lastVolumeAttempt.set(ownerId, now);
-        FluxDispatcher.dispatch({
-            type: "AUDIO_SET_LOCAL_VOLUME",
-            context: "stream",
-            userId: ownerId,
-            volume: target,
-        } as any);
 
-        // Dispatch is the normal path. Calling the connection directly makes sure
-        // the volume lands even if no reducer listener picked the event up.
-        connection?.setLocalVolume(ownerId, target);
+        if (target > 100) {
+            // Discord syncs AUDIO_SET_LOCAL_VOLUME through audioContextSettings. Values
+            // above 100% get corrupted by that sync and come back as a near-zero volume.
+            // Repair old synced values with 100%, then boost only the live connection so
+            // the boost never enters the synced setting.
+            if (!syncedVolumeRepaired.has(ownerId)) {
+                dispatchLocalVolume(ownerId, 100);
+                syncedVolumeRepaired.add(ownerId);
+            }
+
+            if (connection) connection.setLocalVolume(ownerId, target);
+            else setLocalVolumeDirect(ownerId, target);
+        } else {
+            dispatchLocalVolume(ownerId, target);
+            connection?.setLocalVolume(ownerId, target);
+        }
 
         appliedVolume.set(ownerId, target);
         appliedConnection.set(ownerId, connection ?? null);
@@ -429,6 +447,27 @@ function applyStreamVolume(ownerId: string, force = false) {
         setLocalVolumeDirect(ownerId, target);
         appliedVolume.set(ownerId, target);
         appliedConnection.set(ownerId, connection ?? null);
+    }
+}
+
+function reapplyBoostedStreamVolumes() {
+    const target = settings.store.streamVolume;
+    if (target <= 100) return;
+
+    try {
+        for (const participant of getStreamParticipants()) {
+            const ownerId = participant.stream.ownerId;
+            const connection = getStreamConnection(ownerId);
+            if (connection) {
+                connection.setLocalVolume(ownerId, target);
+                appliedVolume.set(ownerId, target);
+                appliedConnection.set(ownerId, connection);
+            } else {
+                setLocalVolumeDirect(ownerId, target);
+            }
+        }
+    } catch (error) {
+        logger.error("Failed to reapply boosted stream volume", error);
     }
 }
 
@@ -800,6 +839,7 @@ export default definePlugin({
 
     start() {
         FluxDispatcher.subscribe("VIDEO_SIZE_UPDATE" as any, onVideoSizeUpdate as any);
+        FluxDispatcher.subscribe("USER_SETTINGS_PROTO_UPDATE" as any, reapplyBoostedStreamVolumes as any);
         SettingsStore.addChangeListener("plugins.ViewerStream.allowedQualities", resetQualityState);
         SettingsStore.addChangeListener("plugins.ViewerStream.streamVolume", reapplyVolume);
         SettingsStore.addChangeListener("plugins.ViewerStream.preventDucking", applyDucking);
@@ -814,6 +854,7 @@ export default definePlugin({
 
     stop() {
         FluxDispatcher.unsubscribe("VIDEO_SIZE_UPDATE" as any, onVideoSizeUpdate as any);
+        FluxDispatcher.unsubscribe("USER_SETTINGS_PROTO_UPDATE" as any, reapplyBoostedStreamVolumes as any);
         SettingsStore.removeChangeListener("plugins.ViewerStream.allowedQualities", resetQualityState);
         SettingsStore.removeChangeListener("plugins.ViewerStream.streamVolume", reapplyVolume);
         SettingsStore.removeChangeListener("plugins.ViewerStream.preventDucking", applyDucking);
@@ -831,5 +872,6 @@ export default definePlugin({
         appliedVolume.clear();
         appliedConnection.clear();
         lastVolumeAttempt.clear();
+        syncedVolumeRepaired.clear();
     },
 });
